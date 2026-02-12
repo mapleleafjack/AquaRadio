@@ -22,11 +22,16 @@ public:
   void setCount(uint8_t n);
   void setBackgroundColor(uint16_t c);
   void resetAll();
+  void setAudioLevel(float l);
 
     // set one colour for all fish
   void setGlobalBodyColor(uint16_t c);
   // set per-fish colours (vector size == activeCount or MAX)
   void setBodyColors(const std::vector<uint16_t>& colors);
+
+  // Save/restore fish positions
+  std::vector<FishState> getStates() const;
+  void setStates(const std::vector<FishState>& states);
 
 private:
   TFT_eSPI*           tft;

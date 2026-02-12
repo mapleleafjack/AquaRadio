@@ -15,8 +15,8 @@ enum class VisKind : uint8_t {
     DNA,
     Aquarium,
     Bands,
-    Clock // Add new visualisation for clock
-    // (DISABLED: implementation removed due to boot loop)
+    Clock,
+    Rainbow
 };
 
 /* ── Forward reference to the gain scalar owned by main.cpp ── */
@@ -55,6 +55,12 @@ extern uint16_t gDnaColor; // Add this in main.cpp if you want color control
 // Additional Aquarium settings
 extern float gFishCount; // Change this to match main.cpp: was int, now float for menu compatibility
 extern uint16_t gFishColor; // Add this in main.cpp if you want color control
+
+// Shared audio-reactive sensitivity (used by DNA, Aquarium, Bars)
+extern float gSensitivity;
+
+// Aquarium base fish speed
+extern float gFishSpeed;
 
 // Additional Bars settings
 extern VisSetting  barsSettings[];

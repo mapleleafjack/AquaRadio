@@ -19,6 +19,8 @@ extern VisSetting dnaSettings[];
 extern const int kDnaSettingsCount;
 extern VisSetting aquariumSettings[];
 extern const int kAquariumSettingsCount;
+extern VisSetting barsSettings[];
+extern const int kBarsSettingsCount;
 
 extern float gFishCount;
 extern float gFishHue;
@@ -58,8 +60,9 @@ void MenuManager::begin() {
 
 void MenuManager::buildMenus() {
   // Main
-  _mainMenu.addItem("Volume",          [&]{ _uiState = UiState::AdjustVolume;          drawAdjustVolume(); });
+  _mainMenu.addItem("Volume",          [&]{ Serial.printf("[menu] -> Volume, heap=%u\n", ESP.getFreeHeap()); _uiState = UiState::AdjustVolume;          drawAdjustVolume(); });
   _mainMenu.addItem("Visualisation",   [&]{
+    Serial.printf("[menu] -> Visualisation, heap=%u\n", ESP.getFreeHeap());
     _visMenu.clear();
     // Show settings for current visualisation
     if (_visKind == VisKind::DNA) {
@@ -80,6 +83,15 @@ void MenuManager::buildMenus() {
           drawAdjustVisValue();
         });
       }
+    } else if (_visKind == VisKind::Bands) {
+      for (int i = 0; i < kBarsSettingsCount; ++i) {
+        _visMenu.addItem(barsSettings[i].name, [&, i]{
+          _currVisSettings = barsSettings + i;
+          _currVisSetCount = 1;
+          _uiState = UiState::AdjustVisValue;
+          drawAdjustVisValue();
+        });
+      }
     } else {
       _visMenu.addItem("No settings", []{});
     }
@@ -91,17 +103,18 @@ void MenuManager::buildMenus() {
     _visMenu.draw();
   });
   _mainMenu.addItem("Animation", [&]{
+    Serial.printf("[menu] -> Animation, heap=%u\n", ESP.getFreeHeap());
     _currentMenu = &_visTypeMenu; 
     _visTypeMenu.draw();
   });
-  _mainMenu.addItem("Brightness",      [&]{ _uiState = UiState::AdjustBrightness;      drawAdjustBrightness(); });
-  _mainMenu.addItem("Radio station",   [&]{ _uiState = UiState::AdjustStation;         drawAdjustStation(); });
-  _mainMenu.addItem("Close",           [&]{ _uiState = UiState::Display; _tft.fillScreen(TFT_BLACK); });
+  _mainMenu.addItem("Brightness",      [&]{ Serial.printf("[menu] -> Brightness, heap=%u\n", ESP.getFreeHeap()); _uiState = UiState::AdjustBrightness;      drawAdjustBrightness(); });
+  _mainMenu.addItem("Radio station",   [&]{ Serial.printf("[menu] -> Station, heap=%u\n", ESP.getFreeHeap()); _uiState = UiState::AdjustStation;         drawAdjustStation(); });
+  _mainMenu.addItem("Close",           [&]{ Serial.printf("[menu] -> Close, heap=%u\n", ESP.getFreeHeap()); _uiState = UiState::Display; _tft.fillScreen(TFT_BLACK); });
 
   // Animation type
   _visTypeMenu.addItem("DNA", [&]{
     _visKind = VisKind::DNA;
-    _prefs.putUChar("viskind", uint8_t(_visKind));
+    _nvsDirty = true;
     _currVisSettings = dnaSettings;
     _currVisSetCount = kDnaSettingsCount;
     _currentMenu = &_mainMenu;
@@ -109,8 +122,7 @@ void MenuManager::buildMenus() {
   });
   _visTypeMenu.addItem("Aquarium", [&]{
     _visKind = VisKind::Aquarium;
-    _prefs.putUChar("viskind", uint8_t(_visKind));
-    aquarium->resetAll();
+    _nvsDirty = true;
     _currVisSettings = aquariumSettings;
     _currVisSetCount = kAquariumSettingsCount;
     _currentMenu = &_mainMenu;
@@ -119,16 +131,24 @@ void MenuManager::buildMenus() {
   // Add Bands visualisation to menu
   _visTypeMenu.addItem("Bands", [&]{
     _visKind = VisKind::Bands;
-    _prefs.putUChar("viskind", uint8_t(_visKind));
-    _currVisSettings = nullptr;
-    _currVisSetCount = 0;
+    _nvsDirty = true;
+    _currVisSettings = barsSettings;
+    _currVisSetCount = kBarsSettingsCount;
     _currentMenu = &_mainMenu;
     _mainMenu.draw();
   });
   // Add Clock visualisation to menu
   _visTypeMenu.addItem("Clock", [&]{
     _visKind = VisKind::Clock;
-    _prefs.putUChar("viskind", uint8_t(_visKind));
+    _nvsDirty = true;
+    _currVisSettings = nullptr;
+    _currVisSetCount = 0;
+    _currentMenu = &_mainMenu;
+    _mainMenu.draw();
+  });
+  _visTypeMenu.addItem("Rainbow", [&]{
+    _visKind = VisKind::Rainbow;
+    _nvsDirty = true;
     _currVisSettings = nullptr;
     _currVisSetCount = 0;
     _currentMenu = &_mainMenu;
@@ -142,64 +162,51 @@ void MenuManager::buildMenus() {
 
 
 void MenuManager::onShortClick() {
+  Serial.printf("[menu] onShortClick uiState=%d heap=%u\n", (int)_uiState, ESP.getFreeHeap());
   switch (_uiState) {
     // ─── Display: play / stop toggle ─────────────────────
     case UiState::Display:
       if (audioMgr.isPlaying()) {
-        audioMgr.stop();
+        audioMgr.requestStop();
       } else if (WiFi.isConnected()) {
-        audioMgr.play(_stationIndex, _volume);
+        audioMgr.requestPlay(_stationIndex, _volume);
       }
       break;
 
     // ─── Menu navigation ─────────────────────────────────
     case UiState::Menu:
-      _currentMenu->select();
+      if (_currentMenu) _currentMenu->select();
       break;
 
     // ─── Adjust volume … brightness … station … viz value ──
     case UiState::AdjustVolume:
       _uiState = UiState::Menu;
-      _currentMenu->draw();
-      _prefs.putFloat("volume", _volume);
+      if (_currentMenu) _currentMenu->draw();
       audioMgr.setVolume(_volume);
+      _nvsDirty = true;
       break;
     case UiState::AdjustBrightness:
       _uiState = UiState::Menu;
-      _currentMenu->draw();
-      _prefs.putInt("bright", _brightness);
+      if (_currentMenu) _currentMenu->draw();
+      _nvsDirty = true;
       break;
     case UiState::AdjustStation:
       _uiState = UiState::Menu;
-      _currentMenu->draw();
-      _prefs.putInt("station", _stationIndex);
+      if (_currentMenu) _currentMenu->draw();
+      _nvsDirty = true;
       break;
     case UiState::AdjustVisValue:
       _uiState = UiState::Menu;
-      _currentMenu->draw();
-      _prefs.putFloat("visgain", _visGain);
-      audioMgr.setVisGain(_visGain);
-      if (_visKind == VisKind::Aquarium && _currVisSettings) {
-        if (strcmp(_currVisSettings[0].name, "Fish count") == 0 && aquarium) {
-            aquarium->setFishCount(gFishCount);
-            _prefs.putFloat("fishcount", gFishCount);
-        }
-        if (strcmp(_currVisSettings[0].name, "Fish color") == 0 && aquarium) {
-            gFishColor = hueTo565(&_tft, gFishHue, 1.0f, 1.0f);
-            aquarium->setFishBodyColor(gFishColor);
-            _prefs.putFloat("fishhue", gFishHue);
-        }
-        if (strcmp(_currVisSettings[0].name, "Background color") == 0 && aquarium) {
-            gFishBgColor = hueTo565(&_tft, gBgHue, 1.0f, 1.0f);
-            aquarium->setBackgroundColor(gFishBgColor);
-            _prefs.putFloat("bghue", gBgHue);
+      if (_currentMenu) _currentMenu->draw();
+      if (_currVisSettings) {
+        const char* nm = _currVisSettings[0].name;
+        if (strcmp(nm, "Fish color") == 0) {
+          gFishColor = quantize565to332(&_tft, hueTo565(&_tft, gFishHue, 1.0f, 1.0f));
+        } else if (strcmp(nm, "Bg color") == 0) {
+          gFishBgColor = quantize565to332(&_tft, hueTo565(&_tft, gBgHue, 1.0f, 1.0f));
         }
       }
-      // Save DNA rotation if adjusting DNA visualisation
-      if (_visKind == VisKind::DNA && _currVisSettings) {
-        extern float gHelixRot;
-        _prefs.putFloat("helixrot", gHelixRot);
-      }
+      _nvsDirty = true;
       break;
 
     default:
@@ -210,6 +217,7 @@ void MenuManager::onShortClick() {
 
 
 void MenuManager::onLongPress() {
+  Serial.printf("[menu] onLongPress uiState=%d heap=%u\n", (int)_uiState, ESP.getFreeHeap());
   if (_uiState == UiState::Display) {
     _uiState = UiState::Menu;
     _currentMenu = &_mainMenu;
@@ -227,7 +235,6 @@ void MenuManager::onEncoderDetents(int detents) {
       if (_visKind == VisKind::DNA && !audioMgr.isPlaying()) {
         extern float gHelixRot;
         gHelixRot += detents / 3.0f;
-        _prefs.putFloat("helixrot", gHelixRot); // Persist DNA rotation immediately
       } else if (audioMgr.isPlaying()) {
         _volume = constrain(_volume + detents * kVolStep, kVolMin, kVolMax);
         audioMgr.setVolume(_volume);
@@ -236,29 +243,30 @@ void MenuManager::onEncoderDetents(int detents) {
 
     // ─── Menu scroll ──────────────────────────────────────
     case UiState::Menu:
+      if (!_currentMenu) break;
       if (detents > 0) _currentMenu->next();
       else             _currentMenu->prev();
-      _currentMenu->draw();
+      _currentMenu->draw(false);
       break;
 
     // ─── Adjust volume ───────────────────────────────────
     case UiState::AdjustVolume:
       _volume = constrain(_volume + detents * kVolStep, kVolMin, kVolMax);
       audioMgr.setVolume(_volume);
-      drawAdjustVolume();
+      drawAdjustVolume(false);
       break;
 
     // ─── Adjust brightness ───────────────────────────────
     case UiState::AdjustBrightness:
       _brightness = constrain(_brightness + detents * kBrStep, 0, 255);
       ledcWrite(0, _brightness);
-      drawAdjustBrightness();
+      drawAdjustBrightness(false);
       break;
 
     // ─── Adjust station ──────────────────────────────────
     case UiState::AdjustStation:
       _stationIndex = (_stationIndex + detents + kStationCount) % kStationCount;
-      drawAdjustStation();
+      drawAdjustStation(false);
       break;
 
     // ─── Adjust visual value ─────────────────────────────
@@ -266,22 +274,8 @@ void MenuManager::onEncoderDetents(int detents) {
       if (_currVisSettings) {
         VisSetting& s = *_currVisSettings;
         *s.value = constrain(*s.value + detents * s.step, s.min, s.max);
-        // Live update for fish count
-        if (_visKind == VisKind::Aquarium && strcmp(s.name, "Fish count") == 0 && aquarium) {
-            aquarium->setFishCount((uint8_t)gFishCount);
-        }
-        // Live update for fish color (hue)
-        if (_visKind == VisKind::Aquarium && strcmp(s.name, "Fish color") == 0 && aquarium) {
-            gFishColor = hueTo565(&_tft, gFishHue, 1.0f, 1.0f);
-            aquarium->setFishBodyColor(gFishColor);
-        }
-        // Live update for background color (hue)
-        if (_visKind == VisKind::Aquarium && strcmp(s.name, "Background color") == 0 && aquarium) {
-            gFishBgColor = hueTo565(&_tft, gBgHue, 1.0f, 1.0f);
-            aquarium->setBackgroundColor(gFishBgColor);
-        }
-        audioMgr.setVisGain(*s.value);
-        drawAdjustVisValue();
+        // Live updates skipped while in menu (vis is freed)
+        drawAdjustVisValue(false);
       }
       break;
 
@@ -291,53 +285,104 @@ void MenuManager::onEncoderDetents(int detents) {
 }
 
 
-void MenuManager::drawAdjustVolume() {
-  _tft.fillScreen(TFT_BLACK);
-  _tft.setTextSize(2); _tft.setTextDatum(MC_DATUM);
-  _tft.drawString("Volume", _tft.width()/2, 40);
+void MenuManager::drawAdjustVolume(bool full) {
+  int cx = _tft.width()/2;
+  int cy = _tft.height()/2;
+  if (full) {
+    _tft.fillScreen(TFT_BLACK);
+    _tft.setTextDatum(MC_DATUM);
+    _tft.setTextSize(1); _tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    _tft.drawString("Volume", cx, cy - 14);
+  }
+  _tft.setTextDatum(MC_DATUM);
+  _tft.fillRect(0, cy - 2, _tft.width(), 20, TFT_BLACK);
+  _tft.setTextSize(2); _tft.setTextColor(TFT_WHITE, TFT_BLACK);
   char buf[8]; sprintf(buf, "%d%%", int(_volume * 100 + 0.5f));
-  _tft.drawString(buf, _tft.width()/2, 80);
+  _tft.drawString(buf, cx, cy + 6);
 }
 
-void MenuManager::drawAdjustBrightness() {
-  _tft.fillScreen(TFT_BLACK);
-  _tft.setTextSize(2); _tft.setTextDatum(MC_DATUM);
-  _tft.drawString("Brightness", _tft.width()/2, 40);
+void MenuManager::drawAdjustBrightness(bool full) {
+  int cx = _tft.width()/2;
+  int cy = _tft.height()/2;
+  if (full) {
+    _tft.fillScreen(TFT_BLACK);
+    _tft.setTextDatum(MC_DATUM);
+    _tft.setTextSize(1); _tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    _tft.drawString("Brightness", cx, cy - 14);
+  }
+  _tft.setTextDatum(MC_DATUM);
+  _tft.fillRect(0, cy - 2, _tft.width(), 20, TFT_BLACK);
+  _tft.setTextSize(2); _tft.setTextColor(TFT_WHITE, TFT_BLACK);
   char buf[8]; sprintf(buf, "%d", _brightness);
-  _tft.drawString(buf, _tft.width()/2, 80);
+  _tft.drawString(buf, cx, cy + 6);
 }
 
-void MenuManager::drawAdjustStation() {
-  _tft.fillScreen(TFT_BLACK);
-  _tft.setTextSize(2); _tft.setTextDatum(MC_DATUM);
-  _tft.drawString("Station", _tft.width()/2, 40);
-  _tft.drawString(kStationNames[_stationIndex], _tft.width()/2, 80);
+void MenuManager::drawAdjustStation(bool full) {
+  int cx = _tft.width()/2;
+  int cy = _tft.height()/2;
+  if (full) {
+    _tft.fillScreen(TFT_BLACK);
+    _tft.setTextDatum(MC_DATUM);
+    _tft.setTextSize(1); _tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    _tft.drawString("Station", cx, cy - 14);
+  }
+  _tft.setTextDatum(MC_DATUM);
+  _tft.fillRect(0, cy - 2, _tft.width(), 20, TFT_BLACK);
+  _tft.setTextSize(1); _tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  _tft.drawString(kStationNames[_stationIndex], cx, cy + 6);
 }
 
-void MenuManager::drawAdjustVisValue() {
-  _tft.fillScreen(TFT_BLACK);
-  _tft.setTextSize(2); _tft.setTextDatum(MC_DATUM);
+void MenuManager::drawAdjustVisValue(bool full) {
+  _tft.setTextDatum(MC_DATUM);
+  int cx = _tft.width()/2;
+  int cy = _tft.height()/2;
   if (!_currVisSettings) {
-    _tft.drawString("N/A", _tft.width()/2, _tft.height()/2);
+    if (full) _tft.fillScreen(TFT_BLACK);
+    _tft.setTextSize(1);
+    _tft.drawString("N/A", cx, cy);
     return;
   }
   auto &s = _currVisSettings[0];
-  _tft.drawString(s.name, _tft.width()/2, 40);
+  if (full) {
+    _tft.fillScreen(TFT_BLACK);
+    _tft.setTextSize(1); _tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    _tft.drawString(s.name, cx, cy - 14);
+  }
+  _tft.setTextDatum(MC_DATUM);
+  _tft.fillRect(0, cy - 2, _tft.width(), 20, TFT_BLACK);
+  _tft.setTextSize(2); _tft.setTextColor(TFT_WHITE, TFT_BLACK);
   char buf[12]; sprintf(buf, "%.1f", *s.value);
-  _tft.drawString(buf, _tft.width()/2, 80);
+  _tft.drawString(buf, cx, cy + 6);
 
   // Show color preview for color settings
   if (_visKind == VisKind::Aquarium) {
+    int py = cy + 34;
     if (strcmp(s.name, "Fish color") == 0) {
-      uint16_t col = hueTo565(&_tft, gFishHue, 1.0f, 1.0f);
-      int cx = _tft.width()/2, cy = 140;
-      _tft.fillCircle(cx, cy, 24, col);
-      _tft.drawRect(cx-28, cy-28, 56, 56, TFT_WHITE);
-    } else if (strcmp(s.name, "Background color") == 0) {
-      uint16_t col = hueTo565(&_tft, gBgHue, 1.0f, 1.0f);
-      int cx = _tft.width()/2, cy = 140;
-      _tft.fillRect(cx-28, cy-28, 56, 56, col);
-      _tft.drawRect(cx-28, cy-28, 56, 56, TFT_WHITE);
+      uint16_t col = quantize565to332(&_tft, hueTo565(&_tft, gFishHue, 1.0f, 1.0f));
+      _tft.fillCircle(cx, py, 12, col);
+      _tft.drawCircle(cx, py, 13, TFT_WHITE);
+    } else if (strcmp(s.name, "Bg color") == 0) {
+      uint16_t col = quantize565to332(&_tft, hueTo565(&_tft, gBgHue, 1.0f, 1.0f));
+      _tft.fillRect(cx-12, py-12, 24, 24, col);
+      _tft.drawRect(cx-13, py-13, 26, 26, TFT_WHITE);
     }
   }
+}
+
+void MenuManager::saveIfDirty() {
+  if (!_nvsDirty) return;
+  _nvsDirty = false;
+  Serial.printf("[nvs] saving all settings, heap=%u\n", ESP.getFreeHeap());
+  _prefs.putFloat("volume",    _volume);
+  _prefs.putInt("bright",      _brightness);
+  _prefs.putInt("station",     _stationIndex);
+  _prefs.putUChar("viskind",   uint8_t(_visKind));
+  extern float gSensitivity, gFishSpeed, gHelixRot, gBarsHue;
+  _prefs.putFloat("sens",      gSensitivity);
+  _prefs.putFloat("fishspd",   gFishSpeed);
+  _prefs.putFloat("fishcount", gFishCount);
+  _prefs.putFloat("fishhue",   gFishHue);
+  _prefs.putFloat("bghue",     gBgHue);
+  _prefs.putFloat("helixrot",  gHelixRot);
+  _prefs.putFloat("barshue",   gBarsHue);
 }

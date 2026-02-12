@@ -6,7 +6,7 @@ Aquarium::Aquarium(TFT_eSPI* tft, int screenWidth, int screenHeight, uint16_t bg
   canvas = new TFT_eSprite(tft);
   canvas->setColorDepth(8);
   canvas->createSprite(w, h);
-  canvas->setSwapBytes(true);
+  canvas->setSwapBytes(false);
 
   fishSchool = new FishSchool(tft, w, h, bgColor, initialFishCount);
   bubbleManager = new Bubble(tft, w, h);

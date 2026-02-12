@@ -4,8 +4,19 @@
 
 AudioAnalyzer::AudioAnalyzer(size_t fftSamples, size_t numBands, float sampleRate, bool useWindow)
     : _fftSamples(fftSamples), _numBands(numBands), _sampleRate(sampleRate),
-      _fifoIdx(0), _fifoFilled(false), _lastUpdateMs(0), _useWindow(useWindow)
+      _fifo(nullptr), _fifoIdx(0), _fifoFilled(false),
+      _vReal(nullptr), _vImag(nullptr), _bands(nullptr), _fft(nullptr),
+      _lastUpdateMs(0), _useWindow(useWindow), _ready(false)
 {
+    allocate();
+    _ready = true;
+}
+
+AudioAnalyzer::~AudioAnalyzer() {
+    deallocate();
+}
+
+void AudioAnalyzer::allocate() {
     _fifo = new int16_t[_fftSamples]();
     _vReal = new float[_fftSamples]();
     _vImag = new float[_fftSamples]();
@@ -13,18 +24,42 @@ AudioAnalyzer::AudioAnalyzer(size_t fftSamples, size_t numBands, float sampleRat
     _fft = new ArduinoFFT<float>(_vReal, _vImag, _fftSamples, _sampleRate);
 }
 
-AudioAnalyzer::~AudioAnalyzer() {
-    delete[] _fifo;
-    delete[] _vReal;
-    delete[] _vImag;
-    delete[] _bands;
-    delete _fft;
+void AudioAnalyzer::deallocate() {
+    delete[] _fifo;  _fifo = nullptr;
+    delete[] _vReal; _vReal = nullptr;
+    delete[] _vImag; _vImag = nullptr;
+    delete[] _bands; _bands = nullptr;
+    delete _fft;     _fft = nullptr;
+}
+
+void AudioAnalyzer::reinit(size_t fftSamples, size_t numBands, float sampleRate, bool useWindow) {
+    portENTER_CRITICAL(&_spinlock);
+    _ready = false;
+    portEXIT_CRITICAL(&_spinlock);
+    deallocate();
+    _fftSamples = fftSamples;
+    _numBands = numBands;
+    _sampleRate = sampleRate;
+    _useWindow = useWindow;
+    _fifoIdx = 0;
+    _fifoFilled = false;
+    _lastUpdateMs = 0;
+    allocate();
+    portENTER_CRITICAL(&_spinlock);
+    _ready = true;
+    portEXIT_CRITICAL(&_spinlock);
 }
 
 void AudioAnalyzer::pushSample(int16_t sample) {
+    portENTER_CRITICAL(&_spinlock);
+    if (!_ready || !_fifo) {
+        portEXIT_CRITICAL(&_spinlock);
+        return;
+    }
     _fifo[_fifoIdx] = sample;
     _fifoIdx = (_fifoIdx + 1) % _fftSamples;
     if (_fifoIdx == 0) _fifoFilled = true;
+    portEXIT_CRITICAL(&_spinlock);
 }
 
 void AudioAnalyzer::update() {
@@ -34,6 +69,7 @@ void AudioAnalyzer::update() {
     _lastUpdateMs = now;
     // Only update if buffer is filled
     if (!_fifoFilled) return;
+    if (!_ready) return;
     // Copy FIFO to vReal in correct order
     for (size_t i = 0; i < _fftSamples; ++i) {
         size_t idx = (_fifoIdx + i) % _fftSamples;

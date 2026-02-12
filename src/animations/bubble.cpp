@@ -12,20 +12,10 @@ Bubble::Bubble(TFT_eSPI* tft, int screenWidth, int screenHeight) {
     bubbles[i].active = false;
   }
   
-  // Create an off‑screen sprite with 8-bit color depth to support transparency.
-  bubbleSprite = new TFT_eSprite(tft);
-  bubbleSprite->setColorDepth(8);
-  bubbleSprite->createSprite(screenWidth, screenHeight);
-  // Fill with 0 which is the default transparent color in 8-bit sprites.
-  bubbleSprite->fillSprite(0);
-  bubbleSprite->setSwapBytes(true);
+  bubbleSprite = nullptr;
 }
 
 Bubble::~Bubble() {
-  if (bubbleSprite) {
-    bubbleSprite->deleteSprite();
-    delete bubbleSprite;
-  }
 }
 
 void Bubble::addBubble() {

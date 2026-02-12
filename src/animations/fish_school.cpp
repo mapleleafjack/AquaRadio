@@ -62,6 +62,11 @@ void FishSchool::resetAll()
     fish[i]->setBodyColor(globalBodyColor);
 }
 
+void FishSchool::setAudioLevel(float l) {
+  for (uint8_t i = 0; i < activeCount; ++i)
+    fish[i]->setAudioLevel(l);
+}
+
 void FishSchool::setGlobalBodyColor(uint16_t c) {
   globalBodyColor = c;
   for (auto* f : fish) f->setBodyColor(c);
@@ -70,4 +75,17 @@ void FishSchool::setGlobalBodyColor(uint16_t c) {
 void FishSchool::setBodyColors(const std::vector<uint16_t>& colors) {
   for (uint8_t i = 0; i < fish.size() && i < colors.size(); ++i)
     fish[i]->setBodyColor(colors[i]);
+}
+
+std::vector<FishState> FishSchool::getStates() const {
+  std::vector<FishState> states;
+  states.reserve(activeCount);
+  for (uint8_t i = 0; i < activeCount; ++i)
+    states.push_back(fish[i]->getState());
+  return states;
+}
+
+void FishSchool::setStates(const std::vector<FishState>& states) {
+  for (uint8_t i = 0; i < states.size() && i < fish.size(); ++i)
+    fish[i]->setState(states[i]);
 }

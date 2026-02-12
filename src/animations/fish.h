@@ -4,6 +4,10 @@
 #include <TFT_eSPI.h>
 #include <Arduino.h>
 
+struct FishState {
+  float x, y, speed, sinOffset;
+};
+
 class Fish {
 public:
   static const int W = 40;
@@ -21,14 +25,19 @@ public:
   void reset(int screenW, int screenH);   // ➊ NEW
 
   void setSpeedMultiplier(float m) { speedMult = m; }
+  void setAudioLevel(float l)       { audioLevel = l; }
   void setBackgroundColor(uint16_t c) { bgColor = c; }
   void setBodyColor(uint16_t c) { bodyColor = c; }
+
+  FishState getState() const { return { x, y, speed, sinOffset }; }
+  void setState(const FishState& s) { x = s.x; y = s.y; speed = s.speed; sinOffset = s.sinOffset; }
 
 private:
   /* motion */
   float x, y;
   float speed, sinOffset;
   float speedMult = 1.0f;
+  float audioLevel = 0.0f;
 
   /* env */
   int  screenWidth, screenHeight;

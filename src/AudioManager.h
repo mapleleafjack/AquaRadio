@@ -43,6 +43,9 @@ public:
     void begin();
     void play(int stationIndex, float volume);
     void stop();
+    void requestStop();                     // non-blocking: just sets flag
+    void requestPlay(int stationIndex, float volume); // non-blocking: queues a play
+    void poll();                            // call from loop() to process pending requests
     void setVolume(float volume);
     bool isPlaying() const;
     bool getLevel(float& outLevel);
@@ -66,6 +69,12 @@ private:
     int _stationIndex = 0;
     float _visGain = 2.5f;
     AudioOutputI2SRms* _rmsOut = nullptr;
+
+    // Non-blocking play/stop request state
+    volatile bool _pendingPlay = false;
+    volatile bool _pendingStop = false;
+    int   _pendingStationIndex = 0;
+    float _pendingVolume = 0.25f;
 
 public:
     // Returns the number of values written to outLevels (up to maxLen)

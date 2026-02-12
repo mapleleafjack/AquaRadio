@@ -29,9 +29,11 @@ Fish::~Fish()
 /* ───────── logic ───────── */
 void Fish::update()
 {
-  x += speed * speedMult;
-  y += sin(sinOffset) * 1.5f;
-  sinOffset += 0.1f;
+  float audioBoost = 1.0f + 2.0f * audioLevel;
+  x += speed * speedMult * audioBoost;
+  float wiggle = 1.5f + 3.0f * audioLevel;
+  y += sin(sinOffset) * wiggle;
+  sinOffset += 0.1f + 0.15f * audioLevel;
 
   if (x > screenWidth) {
     x = -W;

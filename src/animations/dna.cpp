@@ -1,7 +1,7 @@
 #include "dna.h"
 #include <math.h>
 
-DNA::DNA(TFT_eSPI* d,int w,int h):tft(d),screenW(w),screenH(h),bgColor(ST7735_BLACK){
+DNA::DNA(TFT_eSPI* d,int w,int h):tft(d),screenW(w),screenH(h),bgColor(TFT_BLACK){
   canvas=new TFT_eSprite(tft); canvas->setColorDepth(8);
   canvas->setSwapBytes(false); canvas->createSprite(screenW,screenH);
 }

@@ -35,12 +35,15 @@ public:
   /// call every loop when encoder moved
   void onEncoderDetents(int detents);
 
+  /// call from loop() to flush deferred NVS writes
+  void saveIfDirty();
+
 private:
   void buildMenus();
-  void drawAdjustVolume();
-  void drawAdjustBrightness();
-  void drawAdjustStation();
-  void drawAdjustVisValue();
+  void drawAdjustVolume(bool full = true);
+  void drawAdjustBrightness(bool full = true);
+  void drawAdjustStation(bool full = true);
+  void drawAdjustVisValue(bool full = true);
 
   TFT_eSPI&      _tft;
   Preferences&   _prefs;
@@ -57,4 +60,5 @@ private:
   Menu           _visMenu;
   Menu           _visTypeMenu;
   Menu*          _currentMenu = nullptr;
+  bool            _nvsDirty = false;
 };

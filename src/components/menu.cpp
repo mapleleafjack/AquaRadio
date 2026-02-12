@@ -13,24 +13,59 @@ void Menu::clear() {
     _labels.clear();
     _actions.clear();
     _pos = 0;
+    _winStart = 0;
+    _needsFullRedraw = true;
 }
 
-void Menu::draw() {
+static constexpr int kTopMargin = 4;
+
+void Menu::drawRow(int screenRow, int itemIdx, bool selected) {
+    int w = _tft.width();
+    int y = kTopMargin + screenRow * _rowH;
+    uint16_t bg = selected ? TFT_DARKGREEN : TFT_BLACK;
+    _tft.fillRect(0, y, w, _rowH, bg);
+    _tft.setTextSize(1);
+    _tft.setTextDatum(TL_DATUM);
+    _tft.setTextColor(TFT_WHITE, bg);
+    _tft.drawString(_labels[itemIdx], 4, y + 1);
+}
+
+void Menu::draw(bool full) {
     if (_labels.empty()) return;
+    if (_needsFullRedraw) full = true;
     int count = _labels.size();
     int w = _tft.width(), h = _tft.height();
-    _rowH = h / count;
-    _tft.fillScreen(TFT_BLACK);
-    _tft.setTextSize(2);
-    _tft.setTextDatum(MC_DATUM);
-    for (int i = 0; i < count; ++i) {
-        if (i == _pos) _tft.fillRect(0, i*_rowH, w, _rowH, TFT_DARKGREEN);
-        _tft.drawString(_labels[i], w/2, i*_rowH + _rowH/2);
+    _maxVisible = (h - kTopMargin) / _rowH;
+    if (_maxVisible > count) _maxVisible = count;
+
+    if (_pos < _winStart) _winStart = _pos;
+    if (_pos >= _winStart + _maxVisible) _winStart = _pos - _maxVisible + 1;
+
+    if (full) {
+        _tft.fillScreen(TFT_BLACK);
+        for (int r = 0; r < _maxVisible; ++r)
+            drawRow(r, _winStart + r, (_winStart + r) == _pos);
+        _prevPos = _pos;
+        _needsFullRedraw = false;
+        return;
     }
+
+    int oldWin = _winStart;
+    if (_pos < _winStart) _winStart = _pos;
+    if (_pos >= _winStart + _maxVisible) _winStart = _pos - _maxVisible + 1;
+    if (oldWin != _winStart) {
+        for (int r = 0; r < _maxVisible; ++r)
+            drawRow(r, _winStart + r, (_winStart + r) == _pos);
+    } else {
+        if (_prevPos >= _winStart && _prevPos < _winStart + _maxVisible && _prevPos != _pos)
+            drawRow(_prevPos - _winStart, _prevPos, false);
+        drawRow(_pos - _winStart, _pos, true);
+    }
+    _prevPos = _pos;
 }
 
-void Menu::next() { setPosition(_pos + 1); draw(); }
-void Menu::prev() { setPosition(_pos - 1); draw(); }
+void Menu::next() { setPosition(_pos + 1); }
+void Menu::prev() { setPosition(_pos - 1); }
 
 void Menu::select() {
     if (_pos < _actions.size() && _actions[_pos])

@@ -15,27 +15,42 @@ void AudioManager::begin() {
 void AudioManager::play(int stationIndex, float volume) {
     Serial.printf("AudioManager::play() called: stationIndex=%d, volume=%.2f\n", stationIndex, volume);
     if (_isPlaying) {
-        Serial.println("AudioManager::play(): Stream already running, stopping first...");
-        stop();
-        // Wait for stream to fully stop
-        int wait = 0;
-        while (_isPlaying && wait < 100) { vTaskDelay(10); wait++; }
-        if (_isPlaying) {
-            Serial.println("AudioManager::play(): Previous stream did not stop in time!");
-            return;
-        }
+        // Don't block — queue it via requestPlay and let poll() handle it
+        requestPlay(stationIndex, volume);
+        return;
     }
     _stationIndex = stationIndex;
     _volume = volume;
     _stopFlag = false;
-    xTaskCreatePinnedToCore(streamTask, "stream", 6144, this, 1, &_streamTaskHandle, 0);
+    xTaskCreatePinnedToCore(streamTask, "stream", 8192, this, 1, &_streamTaskHandle, 0);
 }
 
 void AudioManager::stop() {
     Serial.println("AudioManager::stop() called");
+    _stopFlag = true;
+    // Non-blocking: the stream task will see _stopFlag and exit on its own.
+    // poll() will handle any pending play request once _isPlaying becomes false.
+}
+
+void AudioManager::requestStop() {
     if (_isPlaying) {
         _stopFlag = true;
-        while (_isPlaying) vTaskDelay(10);
+    }
+}
+
+void AudioManager::requestPlay(int stationIndex, float volume) {
+    _pendingStationIndex = stationIndex;
+    _pendingVolume = volume;
+    _pendingPlay = true;
+    if (_isPlaying) {
+        _stopFlag = true;  // signal current stream to stop
+    }
+}
+
+void AudioManager::poll() {
+    if (_pendingPlay && !_isPlaying) {
+        _pendingPlay = false;
+        play(_pendingStationIndex, _pendingVolume);
     }
 }
 
@@ -112,7 +127,7 @@ int AudioManager::getLevels(float* outLevels, int maxLen, float decay, float fil
     int n = 0;
     while (xQueueReceive(_ampQ, &qv, 0) == pdTRUE && n < visLen) {
         memmove(sLevels + 1, sLevels, (visLen - 1) * sizeof(float));
-        sLevels[0] = qv * _visGain;
+        sLevels[0] = qv;
         sLastAudioMs = millis();
         ++n;
     }
