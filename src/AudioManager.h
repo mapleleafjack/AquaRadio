@@ -50,7 +50,10 @@ public:
     void requestStop();                     // non-blocking: just sets flag
     void requestPlay(int stationIndex, float volume); // non-blocking: queues a play
     void requestTTS(const char* text);                 // non-blocking: queues a TTS play
+    void requestChat(const char* message);              // non-blocking: queues a chat + TTS play
+    void requestFetchDevice();                            // fetch queued audio from /device/fetch
     void poll();                            // call from loop() to process pending requests
+    const char* getLastMood() const { return _lastMood; }
     void setVolume(float volume);
     bool isPlaying() const;
     bool isTTSBusy() const { return _pendingTTS || _ttsPlaying; }
@@ -87,7 +90,11 @@ private:
     // TTS request state
     volatile bool _pendingTTS = false;
     volatile bool _ttsPlaying = false;
-    char _ttsText[128] = {0};
+    char _ttsText[256] = {0};
+    volatile bool _isChatRequest = false;
+    char _lastMood[16] = {0};
+    char _lastMsgId[16] = {0};
+    volatile bool _isFetchRequest = false;
 
     // Retry state
     static constexpr int kMaxRetries = 3;

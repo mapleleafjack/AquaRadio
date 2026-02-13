@@ -58,6 +58,16 @@ void RobotFace::applySettings() {
   _eyes->setColors(eyeCol, TFT_BLACK);
 }
 
+void RobotFace::setMoodFromString(const char* mood) {
+  if (!_eyes || !mood) return;
+  if (strcmp(mood, "happy") == 0)        _eyes->setMood(HAPPY);
+  else if (strcmp(mood, "angry") == 0)   _eyes->setMood(ANGRY);
+  else if (strcmp(mood, "tired") == 0)   _eyes->setMood(TIRED);
+  else if (strcmp(mood, "laugh") == 0)   _eyes->anim_laugh();
+  else if (strcmp(mood, "confused") == 0) _eyes->anim_confused();
+  else                                    _eyes->setMood(DEFAULT);
+}
+
 void RobotFace::triggerExpression() {
   if (!_eyes) return;
   _expressionIdx = (_expressionIdx + 1) % kNumExpressions;

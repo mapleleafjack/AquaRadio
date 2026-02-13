@@ -175,9 +175,9 @@ void MenuManager::onShortClick() {
         Serial.println("[btn] RobotFace short click");
         if (robotFace) robotFace->triggerExpression();
         if (WiFi.isConnected()) {
-          audioMgr.requestTTS("Hello! I am your robot companion. Nice to meet you!");
+          audioMgr.requestChat("Tell me something fun or interesting!");
         } else {
-          Serial.println("[btn] WiFi not connected, skipping TTS");
+          Serial.println("[btn] WiFi not connected, skipping chat");
         }
       } else {
         if (audioMgr.isPlaying())        audioMgr.requestStop();

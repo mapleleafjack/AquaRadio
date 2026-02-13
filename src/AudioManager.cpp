@@ -58,10 +58,34 @@ void AudioManager::requestTTS(const char* text) {
                   (int)_isPlaying, (int)_ttsPlaying);
     strncpy(_ttsText, text, sizeof(_ttsText) - 1);
     _ttsText[sizeof(_ttsText) - 1] = '\0';
+    _isChatRequest = false;
     _pendingTTS = true;
     if (_isPlaying) {
-        _stopFlag = true;  // stop current radio stream first
+        _stopFlag = true;
     }
+}
+
+void AudioManager::requestChat(const char* message) {
+    if (!message || strlen(message) == 0) return;
+    if (_pendingTTS) return;
+    Serial.printf("[chat] requestChat called, isPlaying=%d, ttsPlaying=%d\n",
+                  (int)_isPlaying, (int)_ttsPlaying);
+    strncpy(_ttsText, message, sizeof(_ttsText) - 1);
+    _ttsText[sizeof(_ttsText) - 1] = '\0';
+    _isChatRequest = true;
+    _isFetchRequest = false;
+    _pendingTTS = true;
+    if (_isPlaying) {
+        _stopFlag = true;
+    }
+}
+
+void AudioManager::requestFetchDevice() {
+    if (_pendingTTS || _ttsPlaying || _isPlaying) return;
+    _ttsText[0] = '\0';
+    _isChatRequest = false;
+    _isFetchRequest = true;
+    _pendingTTS = true;
 }
 
 void AudioManager::poll() {
@@ -156,37 +180,71 @@ void AudioManager::ttsTask(void* param) {
 }
 
 void AudioManager::ttsLoop() {
-    Serial.println("[tts] Starting TTS request to local server");
-    Serial.printf("[tts] Text: %s\n", _ttsText);
+    Serial.printf("[tts] Starting request, fetch=%d chat=%d\n", (int)_isFetchRequest, (int)_isChatRequest);
     Serial.printf("[tts] Free heap: %u\n", ESP.getFreeHeap());
 
-    // URL-encode the text for the GET request
-    String url = String("http://") + kTtsServerHost + ":" + kTtsServerPort + "/tts?text=";
-    for (const char* p = _ttsText; *p; ++p) {
-        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
-            url += *p;
-        } else {
-            char hex[4];
-            snprintf(hex, sizeof(hex), "%%%02X", (uint8_t)*p);
-            url += hex;
+    String url = String("http://") + kTtsServerHost + ":" + kTtsServerPort;
+    if (_isFetchRequest) {
+        url += "/device/fetch";
+    } else if (_isChatRequest) {
+        url += "/chat/esp?message=";
+    } else {
+        url += "/tts?text=";
+    }
+    if (!_isFetchRequest) {
+        for (const char* p = _ttsText; *p; ++p) {
+            if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+                url += *p;
+            } else {
+                char hex[4];
+                snprintf(hex, sizeof(hex), "%%%02X", (uint8_t)*p);
+                url += hex;
+            }
         }
     }
     Serial.printf("[tts] URL: %s\n", url.c_str());
 
     HTTPClient http;
     http.begin(url);
-    http.setTimeout(20000);  // 20s — server needs time to call OpenAI
+    http.setTimeout(_isFetchRequest ? 5000 : 20000);
+    const char* hdrKeys[] = {"X-Mood", "X-Msg-Id"};
+    http.collectHeaders(hdrKeys, 2);
 
     int httpCode = http.GET();
     Serial.printf("[tts] HTTP response code: %d\n", httpCode);
+
+    // For fetch requests, 204 means nothing queued — exit quietly
+    if (_isFetchRequest && httpCode == 204) {
+        http.end();
+        _ttsPlaying = false;
+        _isFetchRequest = false;
+        vTaskDelete(nullptr);
+        return;
+    }
 
     if (httpCode != 200) {
         Serial.printf("[tts] Error: HTTP %d\n", httpCode);
         http.end();
         _ttsPlaying = false;
+        _isFetchRequest = false;
         vTaskDelete(nullptr);
         return;
     }
+
+    // Extract mood and msg ID from headers
+    if (http.hasHeader("X-Mood")) {
+        String mood = http.header("X-Mood");
+        strncpy(_lastMood, mood.c_str(), sizeof(_lastMood) - 1);
+        _lastMood[sizeof(_lastMood) - 1] = '\0';
+        Serial.printf("[tts] Mood: %s\n", _lastMood);
+    }
+    if (http.hasHeader("X-Msg-Id")) {
+        String msgId = http.header("X-Msg-Id");
+        strncpy(_lastMsgId, msgId.c_str(), sizeof(_lastMsgId) - 1);
+        _lastMsgId[sizeof(_lastMsgId) - 1] = '\0';
+    }
+    bool wasFetch = _isFetchRequest;
+    _isFetchRequest = false;
 
     int contentLen = http.getSize();
     Serial.printf("[tts] Content length: %d\n", contentLen);
@@ -265,9 +323,23 @@ void AudioManager::ttsLoop() {
     _audioOut = nullptr;
     _rmsOut = nullptr;
     _isPlaying = false;
-    _ttsPlaying = false;
     _stopFlag = false;
     free(mp3Buf);
+
+    // Confirm playback to server if this was a device fetch
+    if (wasFetch && _lastMsgId[0] != '\0') {
+        HTTPClient confirmHttp;
+        String confirmUrl = String("http://") + kTtsServerHost + ":" + kTtsServerPort
+                          + "/device/played/" + _lastMsgId;
+        confirmHttp.begin(confirmUrl);
+        confirmHttp.setTimeout(3000);
+        int rc = confirmHttp.GET();
+        Serial.printf("[tts] Confirmed playback %s, rc=%d\n", _lastMsgId, rc);
+        confirmHttp.end();
+        _lastMsgId[0] = '\0';
+    }
+
+    _ttsPlaying = false;
     Serial.printf("[tts] Free heap after cleanup: %u\n", ESP.getFreeHeap());
     vTaskDelete(nullptr);
 }

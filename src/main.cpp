@@ -31,6 +31,8 @@
 #include "AudioGeneratorMP3.h"
 #include "AudioOutputI2S.h"
 #include "AudioManager.h"
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 
 AudioManager audioMgr;
 
@@ -178,6 +180,36 @@ static void freeVis();
 static void loadVis();
 
 /* =================================================== */
+/* ── Background device poll task ──────────────────── */
+static volatile bool gDevicePollEnabled = false;
+
+static void devicePollTask(void* param) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (!gDevicePollEnabled || !WiFi.isConnected()
+            || audioMgr.isTTSBusy() || audioMgr.isPlaying()) continue;
+
+        HTTPClient checkHttp;
+        String url = String("http://") + kTtsServerHost + ":" + kTtsServerPort + "/device/check";
+        checkHttp.begin(url);
+        checkHttp.setTimeout(2000);
+        int rc = checkHttp.GET();
+        if (rc == 200) {
+            String body = checkHttp.getString();
+            JsonDocument doc;
+            if (deserializeJson(doc, body) == DeserializationError::Ok && doc["pending"] == true) {
+                Serial.println("[poll] Pending audio found, fetching...");
+                checkHttp.end();
+                audioMgr.requestFetchDevice();
+            } else {
+                checkHttp.end();
+            }
+        } else {
+            checkHttp.end();
+        }
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     delay(100);
@@ -195,6 +227,9 @@ void setup() {
 
     menuMgr.begin();
     audioMgr.begin();
+
+    // Start background device poll task on core 0 (WiFi core)
+    xTaskCreatePinnedToCore(devicePollTask, "devpoll", 4096, nullptr, 1, nullptr, 0);
 
     // Clear any encoder counts accumulated during boot
     encoder.clearCount();
@@ -280,6 +315,7 @@ static void enterScreen(UiState next) {
 /* ── Vis management ───────────────────────────────── */
 
 static void freeVis() {
+    gDevicePollEnabled = false;
     if (aquarium) savedFishStates = aquarium->getFishStates();
     dna.reset();
     aquarium.reset();
@@ -328,6 +364,7 @@ static void loadVis() {
         case VisKind::RobotFace:
             if (audioMgr.isPlaying()) audioMgr.requestStop();
             robotFace.reset(new RobotFace(&tft, tft.width(), tft.height()));
+            gDevicePollEnabled = true;
             break;
         default: break;
     }
@@ -398,12 +435,18 @@ static void drawScreen() {
                 robotFace->setAudioLevel(avgLevel);
                 robotFace->applySettings();
                 robotFace->setLoading(audioMgr.isTTSBusy() && !audioMgr.isPlaying());
-                // Trigger OpenAI TTS greeting on first load
+                // Trigger greeting on first load
                 if (robotFace->greetingRequested() && WiFi.isConnected()
                     && !audioMgr.isPlaying() && !audioMgr.isTTSBusy()) {
                     robotFace->clearGreetingRequest();
-                    audioMgr.requestTTS("Hello! I am your robot companion. Nice to meet you!");
+                    audioMgr.requestChat("Say hello and introduce yourself!");
                 }
+                // Apply mood from last server response
+                const char* mood = audioMgr.getLastMood();
+                if (mood[0] != '\0') {
+                    robotFace->setMoodFromString(mood);
+                }
+                // Polling handled by background task (devicePollTask)
                 robotFace->run();
             }
             break;

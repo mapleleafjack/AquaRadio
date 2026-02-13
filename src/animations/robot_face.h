@@ -20,6 +20,7 @@ public:
   void applySettings();
   void triggerGreeting();
   void triggerExpression();
+  void setMoodFromString(const char* mood);
   bool greetingRequested() const { return _greetingRequested; }
   void clearGreetingRequest()    { _greetingRequested = false; }
 
