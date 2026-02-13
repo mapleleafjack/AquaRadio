@@ -25,9 +25,10 @@ void DigitalClock::run() {
 
   // Only redraw when seconds change
   if (ti.tm_sec == _lastSec) return;
+  bool fullRedraw = (_lastSec < 0);
   _lastSec = ti.tm_sec;
 
-  _tft->fillScreen(TFT_BLACK);
+  if (fullRedraw) _tft->fillScreen(TFT_BLACK);
 
   // Format time HH:MM
   char timeBuf[6];
@@ -49,8 +50,14 @@ void DigitalClock::run() {
   float hue = (float)(ti.tm_sec) / 60.0f;
   uint16_t accentColor = hsvToRgb(hue, 1.0f, 1.0f);
 
-  // Draw time large and centered
   int timeY = _h / 2 - 8;
+
+  // Clear and redraw the pulsing dot
+  _tft->fillCircle(_w / 2, timeY - 20, 2, TFT_BLACK);
+  int dotR = (ti.tm_sec % 2 == 0) ? 2 : 1;
+  _tft->fillCircle(_w / 2, timeY - 20, dotR, accentColor);
+
+  // Draw time large and centered (TFT_BLACK background auto-clears old text)
   _tft->setTextDatum(MC_DATUM);
   _tft->setTextColor(TFT_WHITE, TFT_BLACK);
   _tft->setTextSize(3);
@@ -68,10 +75,6 @@ void DigitalClock::run() {
   _tft->setTextColor(TFT_DARKGREY, TFT_BLACK);
   _tft->setTextDatum(MC_DATUM);
   _tft->drawString(dateBuf, _w / 2, timeY + 24);
-
-  // Small animated dot that pulses each second
-  int dotR = (ti.tm_sec % 2 == 0) ? 2 : 1;
-  _tft->fillCircle(_w / 2, timeY - 20, dotR, accentColor);
 }
 
 uint16_t DigitalClock::hsvToRgb(float h, float s, float v) const {

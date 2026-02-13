@@ -13,6 +13,7 @@ AudioAnalyzer::AudioAnalyzer(size_t fftSamples, size_t numBands, float sampleRat
 }
 
 AudioAnalyzer::~AudioAnalyzer() {
+    _ready = false;
     deallocate();
 }
 
@@ -33,10 +34,28 @@ void AudioAnalyzer::deallocate() {
 }
 
 void AudioAnalyzer::reinit(size_t fftSamples, size_t numBands, float sampleRate, bool useWindow) {
+    // 1. Allocate new buffers OUTSIDE the lock (heap ops can't be in critical section)
+    int16_t* newFifo   = new int16_t[fftSamples]();
+    float*   newVReal  = new float[fftSamples]();
+    float*   newVImag  = new float[fftSamples]();
+    float*   newBands  = new float[numBands]();
+    ArduinoFFT<float>* newFft = new ArduinoFFT<float>(newVReal, newVImag, fftSamples, sampleRate);
+
+    // 2. Swap pointers under the lock so pushSample() on core 0 is safe
     portENTER_CRITICAL(&_spinlock);
     _ready = false;
-    portEXIT_CRITICAL(&_spinlock);
-    deallocate();
+
+    int16_t* oldFifo   = _fifo;
+    float*   oldVReal  = _vReal;
+    float*   oldVImag  = _vImag;
+    float*   oldBands  = _bands;
+    ArduinoFFT<float>* oldFft = _fft;
+
+    _fifo = newFifo;
+    _vReal = newVReal;
+    _vImag = newVImag;
+    _bands = newBands;
+    _fft = newFft;
     _fftSamples = fftSamples;
     _numBands = numBands;
     _sampleRate = sampleRate;
@@ -44,10 +63,16 @@ void AudioAnalyzer::reinit(size_t fftSamples, size_t numBands, float sampleRate,
     _fifoIdx = 0;
     _fifoFilled = false;
     _lastUpdateMs = 0;
-    allocate();
-    portENTER_CRITICAL(&_spinlock);
+
     _ready = true;
     portEXIT_CRITICAL(&_spinlock);
+
+    // 3. Free old buffers OUTSIDE the lock
+    delete[] oldFifo;
+    delete[] oldVReal;
+    delete[] oldVImag;
+    delete[] oldBands;
+    delete oldFft;
 }
 
 void AudioAnalyzer::pushSample(int16_t sample) {
@@ -63,19 +88,26 @@ void AudioAnalyzer::pushSample(int16_t sample) {
 }
 
 void AudioAnalyzer::update() {
-    // Throttle to 30fps (every 33ms)
     uint32_t now = millis();
     if (now - _lastUpdateMs < 33) return;
     _lastUpdateMs = now;
-    // Only update if buffer is filled
-    if (!_fifoFilled) return;
-    if (!_ready) return;
-    // Copy FIFO to vReal in correct order
+    if (!_fifoFilled || !_ready) return;
+
+    // Snapshot the FIFO under the spinlock so pushSample() can't
+    // modify it while we're copying.
+    portENTER_CRITICAL(&_spinlock);
+    if (!_ready || !_fifo) {
+        portEXIT_CRITICAL(&_spinlock);
+        return;
+    }
+    size_t idx = _fifoIdx;
     for (size_t i = 0; i < _fftSamples; ++i) {
-        size_t idx = (_fifoIdx + i) % _fftSamples;
-        _vReal[i] = (float)_fifo[idx];
+        _vReal[i] = (float)_fifo[(idx + i) % _fftSamples];
         _vImag[i] = 0;
     }
+    portEXIT_CRITICAL(&_spinlock);
+
+    // FFT + band computation runs outside the lock (no shared data)
     computeFFT();
     computeBands();
 }

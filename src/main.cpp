@@ -1,8 +1,16 @@
 /**********************************************************************
- *  DNA_Demo_FRT_Stream_V4_4_persistent – web-radio + DNA / Aquarium
+ *  AquaRadio – web-radio + visualisations
+ *
+ *  Architecture:
+ *    ALWAYS-ON (background):  AudioManager (core 0), WiFi, NTP, encoder HW
+ *    SCREEN OWNER (one at a time on core 1):
+ *      Vis  – one of DNA / Aquarium / Bars / Clock / Rainbow
+ *      Menu – scrollable list
+ *      Adjust – single-value editor (volume, brightness, station, vis param)
+ *    Transitions happen ONLY at the top of loop().
  *********************************************************************/
 
-#include "types.h" 
+#include "types.h"
 #include <WiFi.h>
 #include <TFT_eSPI.h>
 #include <Bounce2.h>
@@ -32,6 +40,7 @@ AudioManager audioMgr;
 #include "animations/bars.h"
 #include "animations/clock.h"
 #include "animations/rainbow.h"
+#include "animations/robot_face.h"
 
 /* ── Menu & shared types ───────────────────────────── */
 #include "MenuManager.h"
@@ -40,9 +49,11 @@ AudioManager audioMgr;
 static const char* kSsid     = "Onestream_28F4";
 static const char* kPassword = "87650487";
 
+/* ── TTS server (local Python proxy) ─────────────── */
+const char* kTtsServerHost = "192.168.1.102";
+const int   kTtsServerPort = 5123;
+
 /* ── Playback state ───────────────────────────────── */
-volatile bool   gIsPlaying = false;
-volatile bool   gStopFlag  = false;
 AudioOutputI2S* gAudioOut  = nullptr;
 
 /* ── App-wide mutable state (persists to NVS) ─────── */
@@ -52,34 +63,51 @@ float   gVolume       = 0.25f;
 int     gBrightness   = 255;
 int     gStationIndex = 0;
 
-/*  **global gain scalar required by dnaSettings (extern in types.h)** */
-float   gVisGain      = 1.0f; // No hardcoded 2.5f default, will be set by preferences
-float   gSensitivity  = 1.0f; // Shared audio-reactive sensitivity (0.1 – 3.0)
-float   gFishSpeed    = 0.5f; // Aquarium base fish speed (lower default)
-float   gBarsHue      = 200.0f; // Default blue hue for bars
-int     gNumBands     = 8;   // Dynamic band count, default 16
-uint16_t gBandsColor  = 0x001F; // default blue, 16-bit RGB565
+float   gVisGain      = 1.0f;
+float   gSensitivity  = 1.0f;
+float   gFishSpeed    = 0.5f;
+float   gBarsHue      = 200.0f;
+int     gNumBands     = 8;
+uint16_t gBandsColor  = 0x001F;
 
-/* ── DNA visual adjustable array (now with rotation and color) ─ */
+/* ── RobotFace adjustable settings ─ */
+float   gRoboEyeSize   = 28.0f;
+float   gRoboEyeSpace  = 8.0f;
+float   gRoboEyeRadius = 6.0f;
+float   gRoboMood      = 3.0f;   // 0=default, 1=tired, 2=angry, 3=happy
+float   gRoboEyeHue    = 180.0f; // cyan by default
+
+VisSetting robotFaceSettings[] = {
+    { "Eye size",    &gRoboEyeSize,   2.0f, 10.0f, 50.0f },
+    { "Eye spacing", &gRoboEyeSpace,  2.0f, 2.0f,  30.0f },
+    { "Corner rnd",  &gRoboEyeRadius, 1.0f, 0.0f,  20.0f },
+    { "Eye color",   &gRoboEyeHue,   10.0f, 0.0f, 350.0f },
+    { "Mood",        &gRoboMood,      1.0f, 0.0f,  3.0f  },
+};
+const int kRobotFaceSettingsCount = sizeof(robotFaceSettings) / sizeof(robotFaceSettings[0]);
+
+/* ── DNA visual adjustable array ─ */
 VisSetting dnaSettings[] = {
     { "Sensitivity",  &gSensitivity, 0.1f, 0.1f, 3.0f },
     { "Rotation",     &gHelixRot,    1.0f, -180.0f, 180.0f },
 };
 const int kDnaSettingsCount = sizeof(dnaSettings) / sizeof(dnaSettings[0]);
 
-/* ── Pointers to visualiser instances (global so MenuManager can reset) */
-std::unique_ptr<DNA>      dna;
-std::unique_ptr<Aquarium> aquarium;
-static std::unique_ptr<Bars> bars;
+/* ── Vis instance pointers (only one non-null at a time) ── */
+std::unique_ptr<DNA>          dna;
+std::unique_ptr<Aquarium>     aquarium;
+static std::unique_ptr<Bars>         bars;
 static std::unique_ptr<DigitalClock> digitalClock;
-static std::unique_ptr<Rainbow> rainbow;
-float  gHelixRot = 0.0f;           // rotation offset for DNA when stopped
-uint16_t gDnaColor = 0xFFFF;      // default white, 16-bit RGB565
-float gFishCount = 8.0f;               // default number of fishes (was int)
-float gFishHue = 120.0f;               // default green hue
-float gBgHue = 0.0f;                   // default black (hue doesn't matter for black)
-uint16_t gFishColor = 0x07E0;          // default green, 16-bit RGB565
-uint16_t gFishBgColor = 0x0000;        // default black background
+static std::unique_ptr<Rainbow>      rainbow;
+std::unique_ptr<RobotFace>    robotFace;
+
+float    gHelixRot    = 0.0f;
+uint16_t gDnaColor    = 0xFFFF;
+float    gFishCount   = 8.0f;
+float    gFishHue     = 120.0f;
+float    gBgHue       = 0.0f;
+uint16_t gFishColor   = 0x07E0;
+uint16_t gFishBgColor = 0x0000;
 
 /* ── Aquarium visual adjustable array ─ */
 VisSetting aquariumSettings[] = {
@@ -116,16 +144,38 @@ MenuManager menuMgr(
     gVolume, gBrightness, gStationIndex,
     gVisGain, gCurrVisSettings, gCurrVisSetCount );
 
+/* ── FFT / audio analysis ─────────────────────────── */
+constexpr int   FFT_SAMPLES       = 128;
+constexpr int   kTestVisBuffer    = 32;
+constexpr float FFT_SAMPLING_FREQ = 4000.0f;
+static AudioAnalyzer audioAnalyzer(FFT_SAMPLES, 16, FFT_SAMPLING_FREQ, true);
+
+/* ── Screen transition state ──────────────────────── */
+static UiState  sPrevUiState  = (UiState)255;   // sentinel: force first enter
+static VisKind  sLoadedVis    = (VisKind)255;    // sentinel: nothing loaded
+static std::vector<FishState> savedFishStates;
+
+/* ── WiFi reconnection state ─────────────────────── */
+static uint32_t sLastWiFiCheck = 0;
+static const uint32_t kWiFiCheckMs = 5000;  // check every 5 seconds
+
 /* ── Forward decls ────────────────────────────────── */
 static void loadSettings();
 void setupDisplay();
 void setupPeripherals();
 void setupBacklight();
 void setupWiFi();
-void ensureVis();
 void handleInput();
-void updateVisualisation();
 void pushSampleToAnalyzer(int16_t sample);
+
+// Screen lifecycle
+static void leaveScreen(UiState old);
+static void enterScreen(UiState next);
+static void drawScreen();
+
+// Vis management (called only during transitions)
+static void freeVis();
+static void loadVis();
 
 /* =================================================== */
 void setup() {
@@ -135,7 +185,6 @@ void setup() {
 
     prefs.begin("radio", false);
     loadSettings();
-    // audioMgr.setVisGain(gVisGain); // Ensure AudioManager uses the loaded gain
 
     setupWiFi();
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
@@ -143,117 +192,112 @@ void setup() {
     setupPeripherals();
     setupDisplay();
     setupBacklight();
-    ensureVis();
 
     menuMgr.begin();
     audioMgr.begin();
-    
-    Serial.println("Setup complete! Display should be initialized.");
-    Serial.print("TFT width: ");
-    Serial.println(tft.width());
-    Serial.print("TFT height: ");
-    Serial.println(tft.height());
-}
 
-/* =================================================== */
-void loop() {
-    handleInput();
-    audioMgr.poll();
-    menuMgr.saveIfDirty();
-    updateVisualisation();
-    yield();  // feed the WDT
-}
-
-void setupDisplay() {
-    Serial.println("Initializing TFT display...");
-    tft.init();
-    Serial.println("TFT init done");
-    
-    tft.setRotation(1);
-    Serial.println("Set rotation to 1 (landscape)");
-    
-    // Test with WHITE screen first - should be very obvious
-    tft.fillScreen(TFT_WHITE);
-    Serial.println("Filled screen with WHITE - should be visible!");
-    delay(2000);
-    
-    tft.fillScreen(TFT_BLACK);
-    Serial.println("Filled screen with black");
-    
-    // Test: Draw LARGE bright blocks across entire screen
-    for (int i = 0; i < tft.width(); i += 40) {
-        uint16_t color = (i / 40) % 3 == 0 ? TFT_RED : (i / 40) % 3 == 1 ? TFT_GREEN : TFT_BLUE;
-        tft.fillRect(i, 0, 40, tft.height(), color);
-    }
-    Serial.println("Drew LARGE color test rectangles across full screen");
-    
-    delay(2000);
-    
-    tft.fillScreen(TFT_BLACK);
-    
-    // Draw octopus logo (64x64) centered
-    int cx = tft.width()/2 - 32;
-    int cy = tft.height()/2 - 32;
-    tft.setSwapBytes(true);
-    tft.pushImage(cx, cy, 64, 64, octopus_cute);
-    tft.setSwapBytes(false);
-    Serial.println("Drew octopus logo");
-    
-    delay(1200); // Show logo for 1.2 seconds
-}
-
-void setupPeripherals() {
-    debSw.attach(25, INPUT_PULLUP);
-    debSw.interval(15);
-    encoder.attachFullQuad(26, 27);
+    // Clear any encoder counts accumulated during boot
     encoder.clearCount();
+    debSw.update();
+
+    Serial.printf("[boot] Setup complete. %dx%d, heap=%u\n",
+                  tft.width(), tft.height(), ESP.getFreeHeap());
 }
 
-void setupBacklight() {
-    // Must be called AFTER tft.init() so TFT_eSPI doesn't override pin 32
-    ledcSetup(0, 5000, 8);
-    ledcAttachPin(32, 0);
-    ledcWrite(0, gBrightness);
-    Serial.print("LED PWM brightness set to: ");
-    Serial.println(gBrightness);
+/* =================================================== *
+ *  MAIN LOOP – the only place transitions happen
+ * =================================================== */
+void loop() {
+    /* 1. Handle transitions (safe point) */
+    if (gUiState != sPrevUiState) {
+        Serial.printf("[loop] transition %d -> %d, heap=%u\n",
+                      (int)sPrevUiState, (int)gUiState, ESP.getFreeHeap());
+        leaveScreen(sPrevUiState);
+        enterScreen(gUiState);
+        sPrevUiState = gUiState;
+    }
+
+    /* 2. Draw current screen frame + deferred menu/adjust redraws */
+    drawScreen();
+    menuMgr.drawIfDirty();
+
+    /* 3. Read input (after draw so first frame is always visible) */
+    handleInput();
+
+    /* 4. Process pending audio requests (non-blocking) */
+    audioMgr.poll();
+
+    /* 5. Deferred NVS save */
+    menuMgr.saveIfDirty();
+
+    /* 6. WiFi reconnection */
+    if (millis() - sLastWiFiCheck >= kWiFiCheckMs) {
+        sLastWiFiCheck = millis();
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.println("[wifi] disconnected, reconnecting...");
+            WiFi.disconnect();
+            WiFi.begin(kSsid, kPassword);
+        }
+    }
+
+    /* 7. Feed WDT */
+    yield();
 }
 
-void setupWiFi() {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(kSsid, kPassword);
+/* ── Screen lifecycle ─────────────────────────────── */
+
+static void leaveScreen(UiState old) {
+    if (old == UiState::Display) {
+        freeVis();
+    }
+    // Menu / Adjust screens have no teardown (no sprites to free)
 }
 
-constexpr int FFT_SAMPLES = 128;
-constexpr int kTestVisBuffer = 32;
-constexpr float FFT_SAMPLING_FREQ = 4000.0f;
-static AudioAnalyzer audioAnalyzer(FFT_SAMPLES, 16, FFT_SAMPLING_FREQ, true);
-static VisKind loadedVis = (VisKind)255; // sentinel: nothing loaded
+static void enterScreen(UiState next) {
+    tft.fillScreen(TFT_BLACK);
+    switch (next) {
+        case UiState::Display:
+            loadVis();
+            break;
+        case UiState::Menu:
+            menuMgr.drawCurrentMenu();
+            break;
+        case UiState::AdjustVolume:
+            menuMgr.drawAdjustVolume();
+            break;
+        case UiState::AdjustBrightness:
+            menuMgr.drawAdjustBrightness();
+            break;
+        case UiState::AdjustStation:
+            menuMgr.drawAdjustStation();
+            break;
+        case UiState::AdjustVisValue:
+            menuMgr.drawAdjustVisValue();
+            break;
+    }
+}
 
-static std::vector<FishState> savedFishStates;
+/* ── Vis management ───────────────────────────────── */
 
-void freeVis() {
+static void freeVis() {
     if (aquarium) savedFishStates = aquarium->getFishStates();
     dna.reset();
     aquarium.reset();
     bars.reset();
     digitalClock.reset();
     rainbow.reset();
-    loadedVis = (VisKind)255;
+    robotFace.reset();
+    sLoadedVis = (VisKind)255;
     Serial.printf("[vis] freed, heap=%u\n", ESP.getFreeHeap());
 }
 
-void ensureVis() {
-    if (loadedVis == gVisKind) return;
-    Serial.printf("[vis] switching %d -> %d, heap=%u\n", (int)loadedVis, (int)gVisKind, ESP.getFreeHeap());
+static void loadVis() {
+    if (sLoadedVis == gVisKind) return;
+    // Free any leftover (shouldn't happen but defensive)
+    dna.reset(); aquarium.reset(); bars.reset();
+    digitalClock.reset(); rainbow.reset(); robotFace.reset();
 
-    // Free everything first
-    dna.reset();
-    aquarium.reset();
-    bars.reset();
-    digitalClock.reset();
-    rainbow.reset();
-
-    // Allocate only what's needed
+    Serial.printf("[vis] loading %d, heap=%u\n", (int)gVisKind, ESP.getFreeHeap());
     switch (gVisKind) {
         case VisKind::DNA:
             dna.reset(new DNA(&tft, tft.width(), tft.height()));
@@ -281,13 +325,96 @@ void ensureVis() {
         case VisKind::Rainbow:
             rainbow.reset(new Rainbow(&tft, tft.width(), tft.height()));
             break;
+        case VisKind::RobotFace:
+            if (audioMgr.isPlaying()) audioMgr.requestStop();
+            robotFace.reset(new RobotFace(&tft, tft.width(), tft.height()));
+            break;
+        default: break;
+    }
+    sLoadedVis = gVisKind;
+    Serial.printf("[vis] loaded %d, heap=%u\n", (int)gVisKind, ESP.getFreeHeap());
+}
+
+/* ── Draw current screen (called every loop) ──────── */
+
+static void drawScreen() {
+    switch (gUiState) {
+        case UiState::Display: {
+            // Ensure vis is loaded (handles vis-kind changes from menu)
+            if (sLoadedVis != gVisKind) {
+                freeVis();
+                tft.fillScreen(TFT_BLACK);
+                loadVis();
+            }
+
+            static float levels[kTestVisBuffer] = {0};
+            static float dnaLevels[32] = {0};
+            int safeNumBands = constrain(gNumBands, 1, 32);
+            float idleFill = (gVisKind == VisKind::DNA) ? 1.0f : 0.0f;
+            audioMgr.getLevels(levels, safeNumBands, 0.07f, idleFill);
+
+            for (int i = 0; i < safeNumBands; ++i)
+                levels[i] *= gSensitivity;
+
+            for (int i = 0; i < 32; ++i) {
+                float pos = (float)i * (safeNumBands - 1) / 31.0f;
+                int idx = constrain((int)pos, 0, safeNumBands - 1);
+                float frac = pos - idx;
+                float v0 = levels[idx];
+                float v1 = (idx < safeNumBands - 1) ? levels[idx + 1] : levels[idx];
+                dnaLevels[i] = v0 + (v1 - v0) * frac;
+            }
+
+            static uint32_t lastFrame = 0;
+            uint32_t nowMs = millis();
+            if (nowMs - lastFrame < 33) break; // 30fps cap
+            lastFrame = nowMs;
+
+            if (gVisKind == VisKind::DNA && dna) {
+                dna->run(gHelixRot, 1.4f, 1.2f, dnaLevels);
+            } else if (gVisKind == VisKind::Aquarium && aquarium) {
+                float avgLevel = 0.0f;
+                for (int i = 0; i < safeNumBands; ++i) avgLevel += levels[i];
+                avgLevel /= safeNumBands;
+                aquarium->setSpeedMultiplier(gFishSpeed);
+                aquarium->setAudioLevel(avgLevel);
+                aquarium->run();
+            } else if (gVisKind == VisKind::Clock && digitalClock) {
+                digitalClock->run();
+            } else if (gVisKind == VisKind::Rainbow && rainbow) {
+                rainbow->run();
+            } else if (gVisKind == VisKind::Bands && bars) {
+                audioAnalyzer.update();
+                const float* bands = audioAnalyzer.getBands();
+                if (bands && audioAnalyzer.getNumBands() == (size_t)safeNumBands
+                    && safeNumBands <= 32) {
+                    bars->draw(levels);
+                }
+            } else if (gVisKind == VisKind::RobotFace && robotFace) {
+                // Feed audio level to robot face for mouth animation
+                float avgLevel = 0.0f;
+                for (int i = 0; i < safeNumBands; ++i) avgLevel += levels[i];
+                avgLevel /= safeNumBands;
+                robotFace->setAudioLevel(avgLevel);
+                robotFace->applySettings();
+                robotFace->setLoading(audioMgr.isTTSBusy() && !audioMgr.isPlaying());
+                // Trigger OpenAI TTS greeting on first load
+                if (robotFace->greetingRequested() && WiFi.isConnected()
+                    && !audioMgr.isPlaying() && !audioMgr.isTTSBusy()) {
+                    robotFace->clearGreetingRequest();
+                    audioMgr.requestTTS("Hello! I am your robot companion. Nice to meet you!");
+                }
+                robotFace->run();
+            }
+            break;
+        }
+        // Menu and Adjust screens: drawing handled by menuMgr.drawIfDirty()
         default:
             break;
     }
-    loadedVis = gVisKind;
-    tft.fillScreen(TFT_BLACK);
-    Serial.printf("[vis] loaded %d, heap=%u\n", (int)gVisKind, ESP.getFreeHeap());
 }
+
+/* ── Input handling ───────────────────────────────── */
 
 void handleInput() {
     debSw.update();
@@ -297,12 +424,6 @@ void handleInput() {
     static uint32_t pressStart = 0;
     static bool     longDone   = false;
     bool isShort = false, isLong = false;
-
-    static int prevStationIndex = gStationIndex;
-    if (gStationIndex != prevStationIndex && gUiState == UiState::Display) {
-        audioMgr.requestPlay(gStationIndex, gVolume);
-        prevStationIndex = gStationIndex;
-    }
 
     if (down && pressStart == 0) { pressStart = nowMs; longDone = false; }
     if (down && !longDone && nowMs - pressStart >= 1000) { longDone = true; isLong = true; }
@@ -318,87 +439,43 @@ void handleInput() {
 
     if (isLong)        menuMgr.onLongPress();
     else if (isShort)  menuMgr.onShortClick();
-    if (det) {
-        menuMgr.onEncoderDetents(det);
-    }
+    if (det)           menuMgr.onEncoderDetents(det);
 }
 
-void updateVisualisation() {
-    static bool wasInMenu = false;
-    if (gUiState != UiState::Display) {
-        wasInMenu = true;
-        return;
-    }
-    if (wasInMenu) {
-        wasInMenu = false;
-        if (digitalClock) digitalClock->invalidate();
-        if (rainbow) rainbow->invalidate();
-    }
-    ensureVis();
-    
-    static uint32_t debugTimer = 0;
-    if (millis() - debugTimer > 5000) {
-        Serial.println("updateVisualisation running...");
-        Serial.print("gVisKind: ");
-        Serial.println((int)gVisKind);
-        debugTimer = millis();
-    }
-    
-    static float levels[kTestVisBuffer] = {0};
-    static float dnaLevels[32] = {0}; 
-    static float idleBands[32] = {0}; // Ensure at least 32, but use gNumBands at runtime
-    // Defensive: clamp gNumBands to buffer size
-    int safeNumBands = gNumBands;
-    if (safeNumBands > 32) safeNumBands = 32;
-    if (safeNumBands < 1) safeNumBands = 1;
-    float idleFill = (gVisKind == VisKind::DNA) ? 1.0f : 0.0f;
-    audioMgr.getLevels(levels, safeNumBands, 0.07f, idleFill);
+/* ── Setup helpers ────────────────────────────────── */
 
-    // Apply shared sensitivity to levels (no upper clamp — let sensitivity amplify)
-    for (int i = 0; i < safeNumBands; ++i)
-        levels[i] *= gSensitivity;
+void setupDisplay() {
+    tft.init();
+    tft.setRotation(1);
+    tft.fillScreen(TFT_BLACK);
 
-    for (int i = 0; i < 32; ++i) {
-        float pos = (float)i * (safeNumBands - 1) / 31.0f;
-        int idx = (int)pos;
-        float frac = pos - idx;
-        // Defensive: clamp idx
-        if (idx < 0) idx = 0;
-        if (idx >= safeNumBands) idx = safeNumBands - 1;
-        float v0 = levels[idx];
-        float v1 = (idx < safeNumBands - 1) ? levels[idx + 1] : levels[idx];
-        dnaLevels[i] = v0 + (v1 - v0) * frac;
-    }
-    static uint32_t lastFrame = 0;
-    uint32_t nowMs = millis();
-    if (nowMs - lastFrame >= 33) { // 30fps max
-        lastFrame = nowMs;
-        if (gVisKind == VisKind::DNA) {
-            if (dna) dna->run(gHelixRot, 1.4f, 1.2f, dnaLevels);
-        } else if (gVisKind == VisKind::Aquarium) {
-            if (aquarium) {
-                float avgLevel = 0.0f;
-                for (int i = 0; i < safeNumBands; ++i) avgLevel += levels[i];
-                avgLevel /= safeNumBands;
-                aquarium->setSpeedMultiplier(gFishSpeed);
-                aquarium->setAudioLevel(avgLevel);
-                aquarium->run();
-            }
-        } else if (gVisKind == VisKind::Clock) {
-            if (digitalClock) digitalClock->run();
-        } else if (gVisKind == VisKind::Rainbow) {
-            if (rainbow) rainbow->run();
-        } else if (gVisKind == VisKind::Bands) {
-            audioAnalyzer.update();
-            const float* bands = audioAnalyzer.getBands();
-            size_t analyzerBands = audioAnalyzer.getNumBands();
-            if (bars && bands && analyzerBands == safeNumBands) {
-                    if (safeNumBands <= 32) {
-                    bars->draw(levels);
-                }
-            }
-        }
-    }
+    // Draw octopus logo (64x64) centered
+    int cx = tft.width()/2 - 32;
+    int cy = tft.height()/2 - 32;
+    tft.setSwapBytes(true);
+    tft.pushImage(cx, cy, 64, 64, octopus_cute);
+    tft.setSwapBytes(false);
+    delay(1200);
+    tft.fillScreen(TFT_BLACK);
+    Serial.println("[boot] Display ready");
+}
+
+void setupPeripherals() {
+    debSw.attach(25, INPUT_PULLUP);
+    debSw.interval(15);
+    encoder.attachFullQuad(26, 27);
+    encoder.clearCount();
+}
+
+void setupBacklight() {
+    ledcSetup(0, 5000, 8);
+    ledcAttachPin(32, 0);
+    ledcWrite(0, gBrightness);
+}
+
+void setupWiFi() {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(kSsid, kPassword);
 }
 
 /* ── Load persistent settings ─────────────────────── */
@@ -412,7 +489,6 @@ static void loadSettings() {
     gFishCount    = prefs.getFloat("fishcount", 8.0f);
     gFishHue      = prefs.getFloat("fishhue", 120.0f);
     gBgHue        = prefs.getFloat("bghue", 0.0f);
-    // Quantize to 332 palette so colors match the 8-bit aquarium canvas
     gFishColor    = quantize565to332(&tft, hueTo565(&tft, gFishHue, 1.0f, 1.0f));
     gFishBgColor  = quantize565to332(&tft, hueTo565(&tft, gBgHue, 1.0f, 1.0f));
     gHelixRot     = prefs.getFloat("helixrot", 0.0f);
@@ -421,20 +497,13 @@ static void loadSettings() {
     gBarsHue      = prefs.getFloat("barshue", 200.0f);
     gBandsColor   = hueTo565(&tft, gBarsHue);
     gNumBands     = prefs.getInt("numbands", 16);
-}
-
-
-/* When bands color changes, update color and persist */
-void onBandsColorChanged() {
-    gBandsColor = hueTo565(&tft, gBarsHue);
-    prefs.putFloat("barshue", gBarsHue);
-    if (bars) {
-        bars->setBarColor(gBandsColor);
-        bars->forceClearOnNextDraw(); // Clear background when color changes
-    }
+    gRoboEyeSize  = prefs.getFloat("robosz",   28.0f);
+    gRoboEyeSpace = prefs.getFloat("robospc",  8.0f);
+    gRoboEyeRadius= prefs.getFloat("robornd",  6.0f);
+    gRoboMood     = prefs.getFloat("robomood", 3.0f);
+    gRoboEyeHue   = prefs.getFloat("robohue",  180.0f);
 }
 
 void pushSampleToAnalyzer(int16_t sample) {
-    // Only buffer the sample for FFT, do not log or do heavy work here!
     audioAnalyzer.pushSample(sample);
 }

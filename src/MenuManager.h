@@ -9,6 +9,8 @@ extern AudioManager audioMgr;
 
 extern VisSetting aquariumSettings[];
 extern const int kAquariumSettingsCount;
+extern VisSetting robotFaceSettings[];
+extern const int kRobotFaceSettingsCount;
 
 class MenuManager {
 public:
@@ -23,27 +25,22 @@ public:
               VisSetting*& currVisSettings,
               int& currVisSetCount);
 
-  /// call once in setup()
-  void begin();
+  void begin();           // call once in setup()
+  void onShortClick();    // encoder button release
+  void onLongPress();     // encoder button long press
+  void onEncoderDetents(int detents);  // encoder rotation
 
-  /// on encoder‐button release
-  void onShortClick();
-
-  /// on encoder‐button long press
-  void onLongPress();
-
-  /// call every loop when encoder moved
-  void onEncoderDetents(int detents);
-
-  /// call from loop() to flush deferred NVS writes
+  // Called from main loop only — safe draw phase
   void saveIfDirty();
-
-private:
-  void buildMenus();
+  void drawIfDirty();     // redraws menu/adjust if flagged dirty
+  void drawCurrentMenu(); // full redraw of current menu
   void drawAdjustVolume(bool full = true);
   void drawAdjustBrightness(bool full = true);
   void drawAdjustStation(bool full = true);
   void drawAdjustVisValue(bool full = true);
+
+private:
+  void buildMenus();
 
   TFT_eSPI&      _tft;
   Preferences&   _prefs;
@@ -56,9 +53,20 @@ private:
   VisSetting*&   _currVisSettings;
   int&           _currVisSetCount;
 
+  // Pre-built menus (never cleared/rebuilt at runtime)
   Menu           _mainMenu;
-  Menu           _visMenu;
+  Menu           _visSettingsDna;
+  Menu           _visSettingsAquarium;
+  Menu           _visSettingsBars;
+  Menu           _visSettingsRobot;
+  Menu           _visSettingsNone;   // for vis types with no settings
   Menu           _visTypeMenu;
   Menu*          _currentMenu = nullptr;
-  bool            _nvsDirty = false;
+
+  // Dirty flags — set by callbacks, consumed by drawIfDirty()
+  bool           _nvsDirty   = false;
+  uint32_t       _nvsDirtyAt = 0;      // millis() when _nvsDirty was set
+  static constexpr uint32_t kNvsDebounceMs = 500;  // wait before writing
+  bool           _drawDirty  = false;  // menu needs full redraw
+  bool           _valueDirty = false;  // adjust value needs partial redraw
 };

@@ -7,6 +7,10 @@
 #include "AudioOutputI2S.h"
 #include "types.h"
 
+// TTS server configuration (local Python proxy)
+extern const char* kTtsServerHost;  // e.g. "192.168.1.100"
+extern const int   kTtsServerPort;  // e.g. 5123
+
 extern void pushSampleToAnalyzer(int16_t sample);
 
 class AudioOutputI2SRms : public AudioOutputI2S {
@@ -45,9 +49,11 @@ public:
     void stop();
     void requestStop();                     // non-blocking: just sets flag
     void requestPlay(int stationIndex, float volume); // non-blocking: queues a play
+    void requestTTS(const char* text);                 // non-blocking: queues a TTS play
     void poll();                            // call from loop() to process pending requests
     void setVolume(float volume);
     bool isPlaying() const;
+    bool isTTSBusy() const { return _pendingTTS || _ttsPlaying; }
     bool getLevel(float& outLevel);
     void setVisGain(float gain);
     float getVisGain() const;
@@ -55,9 +61,11 @@ public:
 
 public:
     static void streamTask(void* param);
+    static void ttsTask(void* param);
 
 private:
     void streamLoop();
+    void ttsLoop();
 
     QueueHandle_t _ampQ = nullptr;
     volatile uint32_t _lastAudioMs = 0;
@@ -73,8 +81,19 @@ private:
     // Non-blocking play/stop request state
     volatile bool _pendingPlay = false;
     volatile bool _pendingStop = false;
-    int   _pendingStationIndex = 0;
-    float _pendingVolume = 0.25f;
+    volatile int   _pendingStationIndex = 0;
+    volatile float _pendingVolume = 0.25f;
+
+    // TTS request state
+    volatile bool _pendingTTS = false;
+    volatile bool _ttsPlaying = false;
+    char _ttsText[128] = {0};
+
+    // Retry state
+    static constexpr int kMaxRetries = 3;
+    static constexpr uint32_t kRetryBaseMs = 2000;  // 2s, 4s, 8s backoff
+    int _retryCount = 0;
+    uint32_t _retryAfterMs = 0;   // millis() timestamp to retry at
 
 public:
     // Returns the number of values written to outLevels (up to maxLen)

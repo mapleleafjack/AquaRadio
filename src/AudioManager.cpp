@@ -1,6 +1,8 @@
 #include "AudioManager.h"
 #include <cmath>
 #include <algorithm>
+#include <HTTPClient.h>
+#include "AudioFileSourcePROGMEM.h"
 #include "types.h"
 
 extern AudioOutputI2S* gAudioOut;
@@ -19,7 +21,7 @@ void AudioManager::play(int stationIndex, float volume) {
         requestPlay(stationIndex, volume);
         return;
     }
-    _stationIndex = stationIndex;
+    _stationIndex = constrain(stationIndex, 0, kStationCount - 1);
     _volume = volume;
     _stopFlag = false;
     xTaskCreatePinnedToCore(streamTask, "stream", 8192, this, 1, &_streamTaskHandle, 0);
@@ -39,17 +41,41 @@ void AudioManager::requestStop() {
 }
 
 void AudioManager::requestPlay(int stationIndex, float volume) {
-    _pendingStationIndex = stationIndex;
+    _pendingStationIndex = constrain(stationIndex, 0, kStationCount - 1);
     _pendingVolume = volume;
     _pendingPlay = true;
+    _retryCount = 0;       // explicit user request resets retry state
+    _retryAfterMs = 0;
     if (_isPlaying) {
         _stopFlag = true;  // signal current stream to stop
     }
 }
 
+void AudioManager::requestTTS(const char* text) {
+    if (!text || strlen(text) == 0) return;
+    if (_pendingTTS) return;  // already queued
+    Serial.printf("[tts] requestTTS called, isPlaying=%d, ttsPlaying=%d\n",
+                  (int)_isPlaying, (int)_ttsPlaying);
+    strncpy(_ttsText, text, sizeof(_ttsText) - 1);
+    _ttsText[sizeof(_ttsText) - 1] = '\0';
+    _pendingTTS = true;
+    if (_isPlaying) {
+        _stopFlag = true;  // stop current radio stream first
+    }
+}
+
 void AudioManager::poll() {
-    if (_pendingPlay && !_isPlaying) {
+    // TTS takes priority over radio play
+    if (_pendingTTS && !_isPlaying && !_ttsPlaying) {
+        _pendingTTS = false;
+        _ttsPlaying = true;
+        xTaskCreatePinnedToCore(ttsTask, "tts", 16384, this, 1, nullptr, 0);
+        return;
+    }
+    if (_pendingPlay && !_isPlaying && !_ttsPlaying) {
+        if (_retryAfterMs && millis() < _retryAfterMs) return;  // waiting for backoff
         _pendingPlay = false;
+        _retryAfterMs = 0;
         play(_pendingStationIndex, _pendingVolume);
     }
 }
@@ -102,14 +128,147 @@ void AudioManager::streamLoop() {
         mp3.loop();
         vTaskDelay(1);
     }
+    _retryCount = 0;  // successful playback session, reset retries
 cleanup:
     Serial.println("[streamLoop] Cleaning up and exiting");
     gAudioOut = nullptr;
     _audioOut = nullptr;
     _rmsOut = nullptr;
     _isPlaying = false;
+    // If mp3.begin() failed and not a user-initiated stop, schedule retry
+    if (!mp3Ok && !_stopFlag && _retryCount < kMaxRetries) {
+        uint32_t backoff = kRetryBaseMs << _retryCount;  // 2s, 4s, 8s
+        _retryCount++;
+        Serial.printf("[streamLoop] Retry %d/%d in %ums\n", _retryCount, kMaxRetries, backoff);
+        _pendingStationIndex = _stationIndex;
+        _pendingVolume = _volume;
+        _retryAfterMs = millis() + backoff;
+        _pendingPlay = true;
+    }
     _stopFlag  = false;
+    _streamTaskHandle = nullptr;
     Serial.printf("[streamLoop] Free heap after cleanup: %u\n", ESP.getFreeHeap());
+    vTaskDelete(nullptr);
+}
+
+void AudioManager::ttsTask(void* param) {
+    static_cast<AudioManager*>(param)->ttsLoop();
+}
+
+void AudioManager::ttsLoop() {
+    Serial.println("[tts] Starting TTS request to local server");
+    Serial.printf("[tts] Text: %s\n", _ttsText);
+    Serial.printf("[tts] Free heap: %u\n", ESP.getFreeHeap());
+
+    // URL-encode the text for the GET request
+    String url = String("http://") + kTtsServerHost + ":" + kTtsServerPort + "/tts?text=";
+    for (const char* p = _ttsText; *p; ++p) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            url += *p;
+        } else {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%%%02X", (uint8_t)*p);
+            url += hex;
+        }
+    }
+    Serial.printf("[tts] URL: %s\n", url.c_str());
+
+    HTTPClient http;
+    http.begin(url);
+    http.setTimeout(20000);  // 20s — server needs time to call OpenAI
+
+    int httpCode = http.GET();
+    Serial.printf("[tts] HTTP response code: %d\n", httpCode);
+
+    if (httpCode != 200) {
+        Serial.printf("[tts] Error: HTTP %d\n", httpCode);
+        http.end();
+        _ttsPlaying = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    int contentLen = http.getSize();
+    Serial.printf("[tts] Content length: %d\n", contentLen);
+    WiFiClient* stream = http.getStreamPtr();
+
+    if (!stream) {
+        Serial.println("[tts] Failed to get stream pointer");
+        http.end();
+        _ttsPlaying = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    // Read MP3 into buffer
+    size_t bufSize = (contentLen > 0) ? (size_t)contentLen : 32768;
+    if (bufSize > 60000) bufSize = 60000;
+    Serial.printf("[tts] Allocating %u bytes, heap: %u\n", bufSize, ESP.getFreeHeap());
+    uint8_t* mp3Buf = (uint8_t*)malloc(bufSize);
+    if (!mp3Buf) {
+        Serial.println("[tts] Failed to allocate MP3 buffer");
+        http.end();
+        _ttsPlaying = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    size_t totalRead = 0;
+    uint32_t timeout = millis() + 20000;
+    while (totalRead < bufSize && millis() < timeout) {
+        if (stream->available()) {
+            int n = stream->read(mp3Buf + totalRead, bufSize - totalRead);
+            if (n > 0) totalRead += n;
+        } else if (!stream->connected()) {
+            break;
+        } else {
+            vTaskDelay(1);
+        }
+    }
+    http.end();
+    Serial.printf("[tts] Downloaded %u bytes of MP3\n", totalRead);
+
+    if (totalRead == 0) {
+        Serial.println("[tts] No data received");
+        free(mp3Buf);
+        _ttsPlaying = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    // Play the buffered MP3
+    AudioFileSourcePROGMEM src(mp3Buf, totalRead);
+    AudioGeneratorMP3 mp3;
+    AudioOutputI2SRms localOut(_ampQ, _visGain);
+    localOut.SetPinout(14, 12, 22);
+    float ttsGain = constrain(_volume * 3.0f, 0.0f, 1.0f);  // boost TTS 3x vs radio
+    localOut.SetGain(ttsGain);
+    _audioOut = &localOut;
+    _rmsOut = &localOut;
+    gAudioOut = &localOut;
+    localOut.begin();
+
+    _isPlaying = true;
+    bool ok = mp3.begin(&src, &localOut);
+    Serial.printf("[tts] mp3.begin() = %s\n", ok ? "true" : "false");
+
+    if (ok) {
+        while (mp3.isRunning()) {
+            if (_stopFlag) { mp3.stop(); break; }
+            mp3.loop();
+            vTaskDelay(1);
+        }
+    }
+
+    Serial.println("[tts] Playback finished, cleaning up");
+    gAudioOut = nullptr;
+    _audioOut = nullptr;
+    _rmsOut = nullptr;
+    _isPlaying = false;
+    _ttsPlaying = false;
+    _stopFlag = false;
+    free(mp3Buf);
+    Serial.printf("[tts] Free heap after cleanup: %u\n", ESP.getFreeHeap());
     vTaskDelete(nullptr);
 }
 

@@ -16,7 +16,8 @@ enum class VisKind : uint8_t {
     Aquarium,
     Bands,
     Clock,
-    Rainbow
+    Rainbow,
+    RobotFace
 };
 
 /* ── Forward reference to the gain scalar owned by main.cpp ── */
